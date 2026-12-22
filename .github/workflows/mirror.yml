@@ -31,7 +31,7 @@ on:
     # Off the quarter hours, where GitHub drops the most scheduled runs. It still
     # starts only about four of these 96 a day, and SCAN_LIMIT in
     # scan-sponsorship.mjs is sized for four.
-    - cron: "7,22,37,52 * * * *"
+    - cron: "11,26,41,56 * * * *"
   workflow_dispatch:
     inputs:
       scan_limit:
