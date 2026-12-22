@@ -1,0 +1,197 @@
+name: Listings mirror
+
+# Builds the two files on the `listings-data` branch:
+#
+#   listings.json          the compact board the Appwing Worker reads. Rebuilt
+#                          whole on every run.
+#   sponsorship-scan.json  what reading the postings themselves taught us: a
+#                          sponsorship barrier, text addressed to an AI agent, a
+#                          stated rate, who may apply. It accumulates across runs,
+#                          which is why it is not part of the file above.
+#
+# WHERE THIS RUNS. In the public repository zero-abd/appwing-listings, as
+# `.github/workflows/mirror.yml`, because standard runners are free there. The
+# file is written and tested in Appwing's own repository and copied across
+# byte for byte, with the scripts it runs. It is disabled in the repository it is
+# written in. The scripts' headers say why the work is on a runner at all.
+#
+# EVERYTHING HERE AND IN THE LOG IS PUBLIC, so the three values that say where
+# the feed is are SECRETS and not variables: a variable is printed in clear in the
+# log of any step that uses it. `readConfig` in mirror-listings.mjs says what each
+# one is, and stops the run with their names if one is missing.
+#
+# The push cannot start anything: no workflow in either repository runs on
+# `listings-data`. That branch is an orphan, so its commits never appear in the
+# history of the source.
+
+on:
+  schedule:
+    # Off the quarter hours, where GitHub drops the most scheduled runs. It still
+    # starts only about four of these 96 a day, and SCAN_LIMIT in
+    # scan-sponsorship.mjs is sized for four.
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:
+    inputs:
+      scan_limit:
+        description: >-
+          How many postings this run may take on (1-800). Leave blank for the
+          scheduled 400.
+        required: false
+        type: string
+      accept_smaller:
+        description: >-
+          Publish even though the feed has fewer than half the open postings of the
+          last mirror. Only after checking that it is right. An empty board is
+          never published.
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  # One at a time, because two runs would race to push one branch. A second run
+  # WAITS rather than cancelling the first: a scan is up to nine minutes of other
+  # people's bandwidth, and a cancelled run commits none of what it read.
+  group: listings-mirror
+  cancel-in-progress: false
+
+permissions:
+  # The only write this job performs is the mirror commit.
+  contents: write
+
+jobs:
+  mirror:
+    name: fetch, filter, commit
+    runs-on: ubuntu-latest
+    # The scan stops itself after nine minutes (SCAN_BUDGET_MS), its step is
+    # stopped at eleven, and everything else here takes under one.
+    timeout-minutes: 14
+    steps:
+      # The DATA branch at the workspace root. On the very first run it does not
+      # exist, the checkout fails, and the next step creates it.
+      - name: Check out the data branch
+        id: checkout
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          ref: listings-data
+          fetch-depth: 1
+
+      - name: Create the data branch if it does not exist
+        if: steps.checkout.outcome == 'failure'
+        run: |
+          set -euo pipefail
+          git init -b listings-data .
+
+      # The branch this workflow was started from, whatever it is called here.
+      - name: Check out the mirror scripts
+        uses: actions/checkout@v4
+        with:
+          path: tool
+          fetch-depth: 1
+
+      # No install step: the scripts use Node built-ins only.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      # Before the scan, so a job that cannot publish does not first ask hundreds
+      # of employers for a page.
+      - name: Check the configuration
+        env:
+          LISTINGS_UPSTREAM_URL: ${{ secrets.LISTINGS_UPSTREAM_URL }}
+          LISTINGS_AGGREGATOR_HOSTS: ${{ secrets.LISTINGS_AGGREGATOR_HOSTS }}
+          LISTINGS_TRACKING_VALUES: ${{ secrets.LISTINGS_TRACKING_VALUES }}
+        run: node tool/.github/scripts/mirror-listings.mjs --check
+
+      # Before the mirror is rebuilt, over the mirror the PREVIOUS run committed,
+      # so a posting is first read one run after it first appears.
+      #
+      # `continue-on-error` because this talks to hundreds of careers pages and
+      # nothing that happens here may stop the listings below from being built.
+      - name: Read the postings
+        id: scan
+        continue-on-error: true
+        timeout-minutes: 11
+        env:
+          SCAN_LIMIT_INPUT: ${{ inputs.scan_limit }}
+        run: |
+          node tool/.github/scripts/scan-sponsorship.mjs \
+            --listings listings.json \
+            --cache sponsorship-scan.json \
+            --limit "$SCAN_LIMIT_INPUT"
+
+      - name: Build the mirror
+        id: build
+        env:
+          LISTINGS_UPSTREAM_URL: ${{ secrets.LISTINGS_UPSTREAM_URL }}
+          LISTINGS_AGGREGATOR_HOSTS: ${{ secrets.LISTINGS_AGGREGATOR_HOSTS }}
+          LISTINGS_TRACKING_VALUES: ${{ secrets.LISTINGS_TRACKING_VALUES }}
+        run: |
+          node tool/.github/scripts/mirror-listings.mjs \
+            --out listings.json \
+            --scan-cache sponsorship-scan.json \
+            ${{ inputs.accept_smaller && '--accept-smaller' || '' }}
+
+      # Either file moving is worth a commit, and the scan's is worth one even when
+      # the build above FAILED (`!cancelled()`): a feed that is down for a day must
+      # not send every run back to read the same postings again. A failed build has
+      # written nothing, so listings.json is still the last good one, and the job
+      # still ends red.
+      - name: Commit the mirror
+        if: ${{ !cancelled() && (steps.build.outputs.changed == 'true' || steps.scan.outputs.scanChanged == 'true') }}
+        env:
+          REMOTE: https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git
+          MESSAGE: >-
+            ${{ steps.build.outcome == 'success'
+            && format('listings: {0} postings ({1} bytes), {2} sponsorship barriers', steps.build.outputs.count, steps.build.outputs.bytes, steps.build.outputs.barriers)
+            || format('scan: {0} postings read, listings unchanged', steps.scan.outputs.scanned) }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          rm -rf tool
+          # Each guarded: `git add` on a file that is not there is an error, and a
+          # fresh branch may have only one of the two.
+          for file in listings.json sponsorship-scan.json; do
+            if [ -f "$file" ]; then git add "$file"; fi
+          done
+          if git diff --cached --quiet; then
+            echo "nothing to commit"
+            exit 0
+          fi
+          base=$(git rev-parse --verify --quiet HEAD || true)
+          git commit --quiet -m "$MESSAGE"
+          # Tried again only while the branch is where this run found it. If it has
+          # moved, or the checkout failed for some passing reason and this history
+          # is unrelated to it, both files here were built on something else, and
+          # the run must fail rather than replace what is there. Never forced.
+          for attempt in 1 2 3 4; do
+            if git push "$REMOTE" HEAD:refs/heads/listings-data; then exit 0; fi
+            sleep "$(( attempt * ${PUSH_RETRY_SECONDS:-10} ))"
+            if ! tip=$(git ls-remote "$REMOTE" refs/heads/listings-data | cut -f1); then continue; fi
+            # The push landed and only its answer was lost.
+            if [ "$tip" = "$(git rev-parse HEAD)" ]; then exit 0; fi
+            if [ "$tip" != "$base" ]; then
+              echo "::error::listings-data moved during this run; nothing pushed"
+              exit 1
+            fi
+          done
+          echo "::error::the push failed four times"
+          exit 1
+
+      # `scanOutcome` and `readers` are how a scan that fails quietly is noticed:
+      # the job is green either way.
+      - name: Report
+        if: ${{ !cancelled() }}
+        run: |
+          echo "changed=${{ steps.build.outputs.changed }}"
+          echo "count=${{ steps.build.outputs.count }}"
+          echo "bytes=${{ steps.build.outputs.bytes }}"
+          echo "scanOutcome=${{ steps.scan.outcome }}"
+          echo "scanChanged=${{ steps.scan.outputs.scanChanged }}"
+          echo "scannedThisRun=${{ steps.scan.outputs.scanned }}"
+          echo "postingsRead=${{ steps.build.outputs.scanned }}"
+          echo "barriers=${{ steps.build.outputs.barriers }}"
+          echo "payThisRun=${{ steps.scan.outputs.pay }}"
+          echo "payStated=${{ steps.build.outputs.pay }}"
+          echo "readers=${{ steps.scan.outputs.readers }}"
