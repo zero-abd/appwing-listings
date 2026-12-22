@@ -25,13 +25,14 @@ unread, never as having no barrier.
 
 ## Configuration
 
-Three repository secrets, all required. The job stops and names any that are missing.
+Repository secrets. The first three are required: the job stops and names any that are missing.
 
 | Secret | What it is |
 |---|---|
 | `LISTINGS_UPSTREAM_URL` | Address of the listings file |
 | `LISTINGS_AGGREGATOR_HOSTS` | Hosts whose links are not an employer's own site: bare host names, comma-separated |
 | `LISTINGS_TRACKING_VALUES` | Referral values removed from posting links, comma-separated, no quotes |
+| `LISTINGS_NEW_GRAD_URL` | Optional. Address of a second file, of full-time roles. Without it only internships are carried |
 
 ## Why this is a separate public repository
 
@@ -43,7 +44,7 @@ that step runs in GitHub Actions, where standard runners are free on public repo
 The scripts and the workflow are copies from Appwing's private repository, where they
 are tested. Change them there, then copy them here.
 
-- Last copied from Appwing commit: b38b27a1
+- Last copied from Appwing commit: e72fbf3a
 
 ## Notes
 

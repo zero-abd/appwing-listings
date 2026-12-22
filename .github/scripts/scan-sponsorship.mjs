@@ -44,7 +44,11 @@
  *                                 degreeLevels, classYears, standing,
  *                                 schoolRule}`, each null unless stated
  *                                 (./eligibility-text.mjs). Absent on an entry
- *                                 written before revision 8.
+ *                                 written before revision 8. A new-grad entry
+ *                                 also has `experience`, the years it requires.
+ *   roleType                      "new_grad" when it was read as one: pay and
+ *                                 eligibility follow other rules there. Absent
+ *                                 means it was read as an internship.
  *   scannedAt, checkedAt          when it was last READ, and when it was last
  *                                 TRIED. The pair that tells a clean posting
  *                                 from an unreachable one.
@@ -127,7 +131,7 @@ import {
   postingReader,
   workdayCxsUrl,
 } from "./posting-readers.mjs";
-import { countOpen, isCollapsed } from "./mirror-listings.mjs";
+import { countOpen, feedHosts, isCollapsed, namesFeed, roleOf } from "./mirror-listings.mjs";
 
 /**
  * Re-exported so the shape of this module does not change under its callers.
@@ -559,15 +563,15 @@ export function parseCache(body) {
     if (!parsed || typeof parsed !== "object") return emptyCache();
     if (parsed.version !== CACHE_VERSION) return emptyCache();
     if (!parsed.entries || typeof parsed.entries !== "object") return emptyCache();
-    const open = Number.isInteger(parsed.open) && parsed.open > 0 ? { open: parsed.open } : {};
-    return { version: CACHE_VERSION, ...open, entries: { ...parsed.entries } };
+    const count = (key) => (Number.isInteger(parsed[key]) && parsed[key] > 0 ? { [key]: parsed[key] } : {});
+    return { version: CACHE_VERSION, ...count("open"), ...count("openNewGrad"), entries: { ...parsed.entries } };
   } catch {
     return emptyCache();
   }
 }
 
 /**
- * Which cached ids survive this run, and the open count to compare the next with.
+ * Which cached ids survive this run, and the open counts to compare the next with.
  *
  * Normally the ones still on the board. But a board that has lost most of its
  * open postings since the last scan is far likelier to be a broken file than a
@@ -577,12 +581,25 @@ export function parseCache(body) {
  *
  * OPEN postings, not all of them. Closed rows leave the board in bulk whenever it
  * is tidied, and that says nothing about its health.
+ *
+ * EACH ROLE TYPE IS COUNTED ALONE. Counted together, switching the new-grad feed
+ * off would look like losing half the board. No new-grad rows at all is that
+ * switch and not a collapse, because `buildMirror` never publishes an empty
+ * new-grad half: what was read about them is dropped with them.
  */
 export function idsToKeep(listings, cache) {
   const live = new Set(listings.map((l) => l?.id));
-  const open = countOpen(listings);
-  if (!isCollapsed(cache?.open, open)) return { ids: live, open, collapsed: false };
-  return { ids: new Set([...live, ...Object.keys(cache?.entries ?? {})]), open: cache?.open, collapsed: true };
+  const newGrad = listings.filter((l) => roleOf(l) === "new_grad");
+  const open = countOpen(listings) - countOpen(newGrad);
+  const openNewGrad = countOpen(newGrad);
+  const lost = isCollapsed(cache?.open, open);
+  const lostNewGrad = newGrad.length > 0 && isCollapsed(cache?.openNewGrad, openNewGrad);
+  return {
+    ids: lost || lostNewGrad ? new Set([...live, ...Object.keys(cache?.entries ?? {})]) : live,
+    open: lost ? cache?.open : open,
+    openNewGrad: lostNewGrad ? cache?.openNewGrad : openNewGrad,
+    collapsed: lost || lostNewGrad,
+  };
 }
 
 /** Did this read learn anything at all from the posting? */
@@ -690,12 +707,17 @@ export function isFresh(entry, url, now) {
  * today is the one students are opening today. The re-reads behind them do not
  * starve, because a run now holds several days of them.
  *
+ * ROLE TYPES TAKE TURNS, one posting each, so neither can starve the other: with
+ * a backlog on both sides each gets half the run, and what one does not need the
+ * other uses. Turns rather than two halves back to back, because the wall clock
+ * can stop a run before its end.
+ *
  * Ties break on the longest wait and then on id, so two runs over the same inputs
  * choose the same postings, which is what makes this testable at all.
  */
 export function selectToScan(listings, cache, now, limit = SCAN_LIMIT) {
   const entries = (cache && cache.entries) || {};
-  const due = [];
+  const due = { internship: [], new_grad: [] };
   for (const listing of Array.isArray(listings) ? listings : []) {
     if (!listing || typeof listing.id !== "string" || !listing.id) continue;
     if (listing.active === false) continue;
@@ -705,7 +727,8 @@ export function selectToScan(listings, cache, now, limit = SCAN_LIMIT) {
     // every run forever.
     if (!url) continue;
     const entry = entries[listing.id];
-    if (isFresh(entry, url, now)) continue;
+    const role = roleOf(listing);
+    if (isFresh(entry, url, now) && !readAsAnotherRole(entry, role, now)) continue;
     // "Ever read" is anything with a verdict for this url — under any revision
     // — or an attempt under this one. A verdict carried over from an older
     // revision (see `mergeScan`) is due, but it is not worth more than a posting
@@ -716,7 +739,7 @@ export function selectToScan(listings, cache, now, limit = SCAN_LIMIT) {
       entry && entry.url === url && (entry.revision === SCAN_REVISION || entry.status !== "unread")
         ? Number(entry.checkedAt) || 0
         : 0;
-    due.push({
+    due[role].push({
       id: listing.id,
       url,
       title: typeof listing.title === "string" ? listing.title : "",
@@ -725,14 +748,28 @@ export function selectToScan(listings, cache, now, limit = SCAN_LIMIT) {
       checkedAt: everRead,
     });
   }
-  due.sort(
-    (a, b) =>
-      a.priority - b.priority ||
-      b.postedAt - a.postedAt ||
-      a.checkedAt - b.checkedAt ||
-      (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
-  );
-  return due.slice(0, Math.max(0, limit)).map(({ id, url, title }) => ({ id, url, title }));
+  const order = (a, b) =>
+    a.priority - b.priority ||
+    b.postedAt - a.postedAt ||
+    a.checkedAt - b.checkedAt ||
+    (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  const internships = due.internship.sort(order).map(({ id, url, title }) => ({ id, url, title }));
+  const newGrad = due.new_grad.sort(order).map(({ id, url, title }) => ({ id, url, title, roleType: "new_grad" }));
+  const turns = [];
+  for (let i = 0; i < Math.max(internships.length, newGrad.length); i += 1) {
+    turns.push(...internships.slice(i, i + 1), ...newGrad.slice(i, i + 1));
+  }
+  return turns.slice(0, Math.max(0, limit));
+}
+
+/**
+ * Was this verdict read by the other role type's rules, and is it time to read it
+ * again by the right ones? An id can move between the feeds. It waits as long as
+ * a failed try does, so a host that refuses us is not asked on every run.
+ */
+function readAsAnotherRole(entry, role, now) {
+  if (entry.status === "unread" || roleOf(entry) === role) return false;
+  return now - (Number(entry.checkedAt) || 0) >= retryDelay(entry.attemptReason ?? entry.reason);
 }
 
 /**
@@ -827,6 +864,8 @@ export function mergeScan(cache, results, liveIds) {
         // about the job, and `sponsorshipFields` in mirror-listings.mjs reads
         // named fields only, so adding it here changes no mirror byte.
         readBy: result.readBy ?? null,
+        // Which rules read the pay and the eligibility. Absent for internships.
+        ...(result.roleType === "new_grad" ? { roleType: "new_grad" } : {}),
         // This text passed `isShellText`. See `withdrawUncheckedPages`.
         pageCheck: PAGE_CHECK,
         scannedAt: result.at,
@@ -872,6 +911,22 @@ export function mergeScan(cache, results, liveIds) {
   const sorted = {};
   for (const id of Object.keys(entries).sort()) sorted[id] = entries[id];
   return { version: CACHE_VERSION, entries: sorted };
+}
+
+/** The address leads to the feed's own page: not a posting to read. */
+const NOT_AN_EMPLOYER = { ok: false, status: 0, reason: "not_an_employer" };
+
+/**
+ * The postings and the cache without anything that names the feed. An entry holds
+ * its posting's address, so one that is the feed's is never asked for and nothing
+ * about it is kept.
+ */
+export function withoutFeed(listings, cache, feed) {
+  const entries = Object.entries(cache.entries).filter(([, entry]) => !namesFeed(entry, feed));
+  return {
+    listings: listings.filter((l) => !namesFeed(l, feed)),
+    cache: { ...cache, entries: Object.fromEntries(entries) },
+  };
 }
 
 /** The cache file's bytes. One line, sorted keys, no timestamp — see `mergeScan`. */
@@ -1073,6 +1128,7 @@ export async function scanPostings(targets, deps = {}) {
   const startedAt = deps.monotonic ? deps.monotonic() : Date.now();
   const elapsed = () => (deps.monotonic ? deps.monotonic() : Date.now()) - startedAt;
   const budget = deps.budgetMs ?? SCAN_BUDGET_MS;
+  const feed = deps.feed ?? { aggregatorHosts: [] };
   const delayMs = deps.delayMs ?? REQUEST_DELAY_MS;
   const pause = deps.sleep ?? sleep;
   /**
@@ -1129,10 +1185,12 @@ export async function scanPostings(targets, deps = {}) {
     }
     // Refused while this one waited its turn.
     if (backedOff.has(host)) return { ok: false, status: 0, reason: refusals.get(host) ?? "host_refused" };
+    if (namesFeed(url, feed)) return NOT_AN_EMPLOYER;
     let release;
     inFlight.set(host, new Promise((resolve) => (release = resolve)));
     try {
-      return await (deps.get ?? get)(url, accept);
+      const answer = await (deps.get ?? get)(url, accept);
+      return answer.url && namesFeed(answer.url, feed) ? NOT_AN_EMPLOYER : answer;
     } finally {
       readyAt.set(host, elapsed() + delayMs);
       inFlight.delete(host);
@@ -1192,6 +1250,9 @@ export async function scanPostings(targets, deps = {}) {
         outcome = { ok: false, reason: "error", status: 0 };
       }
       const at = now();
+      // Evidence is quoted from here into the cache and the log, both public.
+      let text = outcome.text ?? "";
+      if (namesFeed(text, feed)) text = text.split("\n").filter((line) => !namesFeed(line, feed)).join("\n");
 
       if (!outcome.ok) {
         if (isRefusal(outcome)) {
@@ -1199,11 +1260,11 @@ export async function scanPostings(targets, deps = {}) {
           if (outcome.reason === CHALLENGE) refusals.set(host, CHALLENGE);
         }
         results.push({ id: target.id, url: target.url, read: false, reason: outcome.reason, at });
-      } else if ((outcome.text?.length ?? 0) < MIN_READABLE_CHARS) {
+      } else if (text.length < MIN_READABLE_CHARS) {
         // The JavaScript-shell case, and the reason `open` is not recorded here.
         results.push({ id: target.id, url: target.url, read: false, reason: "thin", at });
       } else {
-        const { status, evidence } = classifyPostingText(outcome.text);
+        const { status, evidence } = classifyPostingText(text);
         // THE SAME TEXT, READ A SECOND WAY, and that is the whole reason this
         // lives in this loop rather than in a scanner of its own. The expensive
         // part of learning anything about a posting is the round trip to
@@ -1211,13 +1272,17 @@ export async function scanPostings(targets, deps = {}) {
         // of which 403. A separate job asking the same question of the same
         // hosts would double that cost to answer a question we are already
         // holding the bytes for.
-        const injection = scanForInjection(outcome.text);
+        const injection = scanForInjection(text);
         // THE SAME TEXT, READ A THIRD WAY, on the argument the comment above
         // makes and for a question upstream cannot answer at all: its feed
         // carries no pay field of any kind, so the posting is the only place a
         // rate exists. See ./pay-text.mjs.
-        const pay = extractPay(outcome.text);
-        const eligibility = extractEligibility(outcome.text);
+        //
+        // By the role type's own rules, for this and for who may apply: "new
+        // grad salary" is somebody else's number on an internship and the
+        // number on a new-grad role.
+        const pay = extractPay(text, target.roleType);
+        const eligibility = extractEligibility(text, target.roleType);
         results.push({
           id: target.id,
           url: target.url,
@@ -1233,6 +1298,7 @@ export async function scanPostings(targets, deps = {}) {
           injectionSnippets: injection.snippets,
           pay,
           eligibility,
+          ...(target.roleType ? { roleType: target.roleType } : {}),
           weak: outcome.weak === true,
           at,
         });
@@ -1330,20 +1396,31 @@ async function main() {
   const limit = readLimit(arg("limit"));
   const dryRun = process.argv.includes("--dry-run");
 
-  const listings = listingsFrom(readIfPresent(listingsPath));
   const before = readIfPresent(cachePath);
-  const cache = withdrawUncheckedPages(parseCache(before));
+  const feed = feedHosts(process.env);
+  const { listings, cache } = withoutFeed(
+    listingsFrom(readIfPresent(listingsPath)),
+    withdrawUncheckedPages(parseCache(before)),
+    feed,
+  );
   const now = Math.floor(Date.now() / 1000);
 
   const targets = selectToScan(listings, cache, now, limit);
-  console.log(`listings=${listings.length} cached=${Object.keys(cache.entries).length} due=${targets.length}`);
+  const newGradDue = targets.filter((t) => t.roleType === "new_grad").length;
+  console.log(
+    `listings=${listings.length} cached=${Object.keys(cache.entries).length} due=${targets.length} newGradDue=${newGradDue}`,
+  );
 
-  const results = targets.length > 0 ? await scanPostings(targets) : [];
+  const results = targets.length > 0 ? await scanPostings(targets, { feed }) : [];
   const keep = idsToKeep(listings, cache);
   if (keep.collapsed) {
     console.log(`the board has ${countOpen(listings)} open postings and had ${cache.open ?? "none"}: no cached read is dropped`);
   }
-  const merged = { ...mergeScan(cache, results, keep.ids), ...(keep.open ? { open: keep.open } : {}) };
+  const merged = {
+    ...mergeScan(cache, results, keep.ids),
+    ...(keep.open ? { open: keep.open } : {}),
+    ...(keep.openNewGrad ? { openNewGrad: keep.openNewGrad } : {}),
+  };
   const next = serializeCache(merged);
 
   const read = results.filter((r) => r.read);

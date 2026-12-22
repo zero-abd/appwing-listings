@@ -28,6 +28,14 @@
  *   - a line with a negation near the subject ("not open to PhD students") is
  *     skipped rather than inverted.
  *
+ * ── A NEW-GRAD ROLE ASKS FOR A FINISHED DEGREE AND FOR EXPERIENCE ───────────
+ *
+ * `extractEligibility(text, "new_grad")` reads a full-time posting. The dates and
+ * the school rule are read the same way. `degreeLevels` holds the degrees that
+ * qualify, finished or not: the least one named and all above it. `standing` is
+ * null, because a year in school is no condition on somebody who has left it. And
+ * there is one more rule, `experience`: the years the posting requires.
+ *
  * Deterministic and dependency-free, for the reason every sibling in this
  * directory gives: it runs on a bare `actions/setup-node`. No model, ever.
  * apps/mcp/test/a-posting-says-who-may-apply.test.ts drives it over fixtures.
@@ -112,6 +120,41 @@ function offersAlternatives(line) {
   return STANDING_WORD.test(line) && OR_OTHER_BRANCH.test(line);
 }
 
+/* ─────────────── other ways in, on a full-time posting ──────────────────── */
+
+/**
+ * A full-time posting with its "or" lines joined to what they are the
+ * alternative of. "Graduating in 2027" with "*OR a recent graduate" on the next
+ * line is one requirement, and half of it hides the job from the other half.
+ */
+function withAlternativesJoined(text) {
+  return String(text ?? "")
+    .replace(/[ \t]+/g, " ")
+    .replace(/(?:(?<=[a-z]{3}|\))[.;,])?[ \t]*\n+[ \t]*(?:[*•·\-–—/][ \t]*)*or\b[ \t]*:?[ \t]*\n*[ \t]*/gi, " or ")
+    .replace(/\bor[ \t]*\n+[ \t]*(?:[*•·\-–—][ \t]*)*/gi, "or ")
+    .replace(/(?<=[a-z]{3}|\))[.;][ \t]+or\b/gi, " or");
+}
+
+/** "or a related technical field": another subject, not another way in. */
+const OR_FIELD =
+  /\bor\s+(?:(?!experience\b|record\b|background\b|skills\b|training\b|years?\b)[\w-]+\s+){0,5}?(?:fields?|disciplines?|subjects?|areas?|majors?|stud(?:y|ies))\b/gi;
+
+/** "or a few years of industry experience", "or you have already graduated". */
+const ANOTHER_WAY_IN =
+  /\bor\b(?:(?!\b(?:with|and|plus|including)\b)[^.;,+]){0,90}?\b(?:experience|skills|background|record|researchers?|training|boot\s?camps?|self-taught|portfolio|certificat\w+)\b|\bor\s+(?:an?\s+)?equivalent\s+(?:\w+\s+){0,2}abilit(?:y|ies)\b|\bor\s+early[-\s]career\b/i;
+
+/** "or recently graduated": the same degree, at another date. */
+const ANOTHER_DATE =
+  /\bor\s+(?:if\s+)?(?:you(?:['’]re|['’]ve|\s+are|\s+have)|are\s+an?|(?:an?\s+)?recent(?:ly)?|(?:have\s+)?(?:already\s+|previously\s+)?graduated|already)\b/i;
+
+function offersAnotherWayIn(line) {
+  return ANOTHER_WAY_IN.test(line.replace(OR_FIELD, " "));
+}
+
+/** "Candidates who plan to attend law school": what they do after this job. */
+const LATER_STUDY =
+  /\blaw\s+school\b|\bentering\s+class\b|\bplan(?:s|ning)?\s+to\s+(?:attend|pursue|apply)\b|\bin\s+the\s+future\b|\btuition\b|\breimburs/i;
+
 /* ───────────────────────────── graduation dates ─────────────────────────── */
 
 const MONTH_NUMBERS = {
@@ -182,10 +225,24 @@ function shift(month, delta) {
   return `${Math.floor(index / 12)}-${pad((index % 12) + 1)}`;
 }
 
-/** Every point the line names that is not the internship's own term. */
+/**
+ * The words before a date that make it a day of WORK, when nothing about
+ * graduating stands between them and it: "commit to an onboarding date by the
+ * end of 2027, please state your graduation date" was read as "graduating by
+ * December 2027".
+ */
+const WORK_DATE = /\bonboard(?:ing)?\b|\bstart(?:ing)?\s+date\b|\bco-?op\s+term\b/gi;
+
+function isWorkDate(before) {
+  const work = [...before.matchAll(WORK_DATE)].pop();
+  return Boolean(work) && !GRAD_EVENT.test(before.slice(work.index));
+}
+
+/** Every point the line names that is not the job's own term. */
 function pointsIn(line) {
   const points = [];
   for (const match of line.matchAll(POINT)) {
+    if (isWorkDate(line.slice(0, match.index))) continue;
     const after = line.slice(match.index + match[0].length);
     if (TERM_OF_THE_JOB.test(after)) continue;
     // "returning to school after Summer 2027", "available during Summer 2027":
@@ -222,7 +279,7 @@ const PLAIN_DATE = /(?:\bin|\bof|\bon|\bdate|:|\bis|\bbe|\bgraduating|\bgraduate
 const INELIGIBLE = /\bnot\s+(?:be\s+)?(?:eligible|considered|open)\b|\bineligible\b|\bcannot\b|\bwill\s+not\b|\bnot\s+(?:be\s+)?graduat|\bmay\s+only\b|\bonly\s+be\s+considered\s+if\b/i;
 const STRICT_LOWER = /(?<!\bon\s+or\s+)\bafter\s*$/i;
 const OR_LATER = /^\s*(?:or\s+(?:later|after|beyond|thereafter)|and\s+(?:later|after|beyond))\b/i;
-const OR_EARLIER = /^\s*(?:or\s+(?:earlier|before|sooner))\b/i;
+const OR_EARLIER = /^\s*(?:or\s+(?:earlier|before|sooner|prior))\b/i;
 
 /**
  * The window one line states, or null.
@@ -343,6 +400,41 @@ function graduation(lines) {
   return { gradWindow, classYears };
 }
 
+/** Somebody who graduated already is welcome, whatever dates stand beside it. */
+const RECENT_GRADUATE = /\brecent(?:ly)?\s+(?:[\w'’/-]+\s+){0,3}?grad/i;
+
+/**
+ * The same two rules on a full-time posting, where most readers have graduated
+ * or are about to, and a date that is one of several ways in hides the job from
+ * all the others. So one rule is read only when it is the only one: a posting
+ * that also takes recent graduates or experience states none, and neither does
+ * one whose lines disagree.
+ */
+function fullTimeGraduation(lines) {
+  const none = { gradWindow: null, classYears: null };
+  const read = [];
+  for (const line of lines) {
+    if (RECENT_GRADUATE.test(line)) return none;
+    if (!GRAD_EVENT.test(line) || LATER_STUDY.test(line)) continue;
+    if (offersAnotherWayIn(line) || ANOTHER_DATE.test(line)) return none;
+    read.push(line);
+  }
+  const each = read.map((line) => graduation([line]));
+  const only = (key, same) => {
+    const found = each.map((g) => g[key]).filter(Boolean);
+    return found.every((f) => same(f) === same(found[0])) ? (found[0] ?? null) : undefined;
+  };
+  const gradWindow = only("gradWindow", (w) => `${w.from}..${w.to}`);
+  const classYears = only("classYears", (c) => c.years.join());
+  if (gradWindow === undefined || classYears === undefined) return none;
+  // Both at once must be one rule said twice.
+  if (gradWindow && classYears) {
+    const within = [gradWindow.from, gradWindow.to].every((m) => m === null || classYears.years.includes(Number(m.slice(0, 4))));
+    if (!within) return none;
+  }
+  return { gradWindow, classYears };
+}
+
 /* ───────────────────────────── degree programmes ────────────────────────── */
 
 const DEGREE_TERMS = [
@@ -439,6 +531,262 @@ function degreeLevels(lines) {
   for (const level of added) levels.add(level);
   const order = ["high_school", "associate", "bachelors", "masters", "mba", "phd"];
   return { levels: order.filter((l) => levels.has(l)), evidence: evidence(first) };
+}
+
+/* ──────────────────────────── finished degrees ──────────────────────────── */
+
+/** Degrees only a full-time posting names, or names in these words. */
+const LESSER_DEGREES = [
+  ["high_school", /\bhigh[\s-]school\s+(?:diploma|degree|graduate|education|equivalen\w+)\b|\bGED\b/i],
+  ["associate", /\bassociate['’]?s?['’]?\s+(?:degree|or\s+bachelor)|\b(?:2|two)(?:\s+or\s+(?:4|four))?[-\s]year\s+(?:\w+\s+)?(?:degree|college|technical)/i],
+  ["bachelors", /\b(?:4|four)[-\s]year\s+(?:\w+\s+)?degree\b/i],
+];
+
+/** "MS Office", "MS SQL": not a degree. */
+const MICROSOFT = /\bMS[-\s]+(?:office|excel|word|sql|project|teams|access|windows|dynamics|azure|visio|powerpoint|suite|365|outlook)\b/gi;
+
+/** The line is about a degree somebody holds or will hold, and not a team's or a benefit. */
+const DEGREE_CUE =
+  /\bdegrees?\b|\bdiploma\b|\bGED\b|\bgraduates?\b|\bundergrad\w*|\bgraduating\b|\b(?:bachelor|master)['’]?s?\b|\bph\.?\s?d\b|\b[BM]\.?(?:S|Eng|Sc|Tech|A)\.?\s*(?:\/|,|\(|in\b|or\b|and\b|with\b|\+)/i;
+
+/** "An excellent degree or PhD": the least one has no level, so there is no least. */
+const UNNAMED_DEGREE_OR = /^(?!.*\b(?:bachelor|undergraduate|b\.?s|b\.?a|master|m\.?s|associate)\b.*\bdegree\s+or\b).*\bdegree\s+or\b(?!\s+(?:higher|above|greater|equivalent|similar)\b)/i;
+
+/** Another way in that needs no degree, in a line that names one. */
+const OR_NO_DEGREE =
+  /\bor\s+(?:an?\s+)?(?:(?:equivalent|comparable|relevant|related|practical|work|professional|industry|hands-on|similar|commensurate|significant)[\w/-]*\s+)(?:(?!fields?\b|disciplines?\b|degrees?\b|subjects?\b|areas?\b)[\w/-]+\s+){0,3}?(?:experience|training|certificat\w+)\b|\bor\s+(?:\w+\s+){0,3}skills\b|\bequivalent\s+(?:[\w/-]+\s+){0,2}?experience\b|\bor\s+(?:an?\s+)?(?:minimum\s+of\s+|at\s+least\s+)?(?:\d+|one|two|three|four|five)\+?\s+years?\b/i;
+/** The same, said of the degree from a sentence of its own. */
+const DEGREE_NOT_NEEDED =
+  /\bin\s+lieu\s+of\s+(?:a\s+)?(?:formal\s+)?(?:education|degree)\b|\bequivalent\s+combination\b|\b(?:substitut\w+(?:\s+for)?|in\s+lieu\s+of)\b[^.;]*\bdegree\b|\bself-taught\b|\bboot\s?camps?\b|\bno\s+(?:specific\s+)?degree\b|\bwithout\s+(?:an?\s+)?degrees?\b/i;
+
+/** "Exceptional undergraduates will also be considered": a lower degree let in after all. */
+const ALSO_TAKEN = /\b(?:considered|welcomed?|eligible|accepted|encouraged)\b/i;
+
+/** "BS degree (MS preferred)": an aside about a better degree leaves the line's own standing. */
+const PREFERRED_ASIDE = /\([^)]*\bprefer[^)]*\)/gi;
+
+/** Somebody else's degree. */
+const OF_THE_FOUNDERS = /\b(?:co-?)?founders?\b|\bC[ET]O\b/i;
+
+/** A year in school is read as a degree level for internships only. */
+const SCHOOL_YEAR_TERM = /freshm/;
+
+const DEGREE_RANK = ["high_school", "associate", "bachelors", "masters", "mba", "phd"];
+
+/**
+ * The degrees that satisfy a full-time posting, or null.
+ *
+ * A finished degree is a MINIMUM: "Bachelor's degree required" takes a PhD. So the
+ * least level any requirement line names is the rule, and every level above it
+ * qualifies. A posting that also lets experience stand in for the degree has no
+ * degree rule at all.
+ */
+function finishedDegrees(lines) {
+  let least = Infinity;
+  let alsoTaken = Infinity;
+  let from = null;
+  for (const raw of lines.flatMap((l) => l.split(/;\s+/))) {
+    if (DEGREE_NOT_NEEDED.test(raw)) return null;
+    const line = raw.replace(MICROSOFT, "").replace(PREFERRED_ASIDE, "").replace(/\bbut\s+not\s+limited\s+to\b/gi, "");
+    if (!DEGREE_CUE.test(line) || LATER_STUDY.test(line)) continue;
+    const found = [...LESSER_DEGREES, ...DEGREE_TERMS.filter(([, p]) => !SCHOOL_YEAR_TERM.test(p.source))]
+      .filter(([, pattern]) => pattern.test(line))
+      .map(([level]) => DEGREE_RANK.indexOf(level));
+    if (found.length === 0) continue;
+    if (OR_NO_DEGREE.test(line) || offersAnotherWayIn(line)) return null;
+    if (ALSO_TAKEN.test(line) && !NEGATION.test(line)) alsoTaken = Math.min(alsoTaken, ...found);
+    if (/\bdesirable\b/i.test(line)) continue;
+    if (PREFERENCE.test(line) || NEGATION.test(line) || NOT_THE_APPLICANT.test(line)) continue;
+    if (INELIGIBLE.test(line) || GENERIC_DEGREE.test(line) || UNNAMED_DEGREE_OR.test(line)) continue;
+    if (PAY_LINE.test(line) || OF_THE_FOUNDERS.test(line)) continue;
+    if (Math.min(...found) < least) {
+      least = Math.min(...found);
+      from = raw;
+    }
+  }
+  return from === null || alsoTaken < least ? null : { levels: DEGREE_RANK.slice(least), evidence: evidence(from) };
+}
+
+/* ──────────────────────────── years of experience ───────────────────────── */
+
+const NUMBER_WORDS = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"];
+const COUNT = String.raw`(\d{1,2}|${NUMBER_WORDS.join("|")})(?:\.\d)?(?:\s*\(\w{1,6}\))?`;
+
+/** "3+ years", "0-2 yrs", "one to three years'", "2 – 4+ years", "18 months". */
+const STATED_YEARS = new RegExp(
+  String.raw`(?<![\w.$/-])${COUNT}\s*(?:\+|plus\b|or\s+more\b)?\s*(?:(?:-|–|—|to|or|and)\s*${COUNT}\s*(?:\+|plus\b)?\s*)?[-\s]?(years?|yrs?|months?)\b['’]?`,
+  "gi",
+);
+
+/** What the years are of, read in the words right after them. */
+const OF_WORK =
+  /^[^.;]{0,90}?\b(?:experience|experienced|exp|developing|development|engineering|programming|coding|working|industry|professional|hands-on|internships?)\b|^\s*as\s+an?\s|^\s*(?:in|as)\s+(?:an?\s+)?(?:\w+\s+){0,3}(?:role|position|environment)\b/i;
+/** Or in the label before them: "Experience: 2+ years", "Required: 0-2 years", "PhD + 1 yr". */
+const WORK_LABEL = /\b(?:degree|ph\.?\s?d\.?|[bm]\.?s\.?|master['’]?s|bachelor['’]?s)\s*\+\s*$|\b(?:experience|required|minimum)\s*(?:level|required|needed)?\s*[:(–-]\s*(?:minimum\s+(?:of\s+)?|at\s+least\s+)?$/i;
+
+/** The years of something else: a degree's length, a programme, a benefit. */
+const OF_SOMETHING_ELSE =
+  /^\s*(?:[\w-]+\s+){0,2}?(?:degree|college|university|bachelor|undergraduate|program(?!\s+manag)|programme|rotation|contract|period|old|ago|commitment|term|anniversary)\b|^\s*of\s+(?:age|study|college|education|school|university|coursework|service|employment|residen\w+|undergraduate)\b/i;
+/** A stretch of time rather than an amount of experience. */
+const A_STRETCH_OF_TIME =
+  /\b(?:within|last|past|previous|first|next|every|after|during|per|each|another)\s+(?:the\s+|of\s+)?$|\bover\s+the\s+(?:\w+\s+)?$/i;
+
+/** The employer talking about itself: "with over 30 years of experience, we …". */
+const EMPLOYER_BEFORE =
+  /\b(?:we|company|firm|team|organi[sz]ation|members?|leaders?|leadership|founders?|mentors?|staff|clients?|customers?|(?<!you\s)who)(?:['’]ve)?\s+(?:\w+\s+){0,3}?(?:have|has|had|bring|brings|boasts?|with|offers?)\s+(?:over\s+|more\s+than\s+|nearly\s+|almost\s+|a\s+combined\s+|combined\s+)?$|\bour\b[^.;]{0,60}$|\bcombined\s+$/i;
+const EMPLOYER_AFTER = /^[^.;]{0,120},\s*(?:we|our|the\s+company)\b|^[^.;]{0,60}\b(?:in\s+business(?!\s+(?:intelligence|analy|develop|operations|administration|or\b|\w+ing\b))|serving\s+(?:our|clients|customers))\b/i;
+/** Somebody else's years: the people one would work with, or years still to come. */
+const NOT_THEIRS =
+  /\b(?:learn(?:ing)?\s+from|work(?:ing)?\s+(?:alongside|with)|mentored\s+by|alongside|guidance\s+of|led\s+by|surrounded\s+by)\b[^.;]{0,80}$|\b(?:gain|earn|acquire|receive|average)\w*\s+(?:\w+\s+){0,2}$/i;
+/** More than anybody asks of an applicant, so it is somebody's history. */
+const MOST_YEARS = 15;
+
+/** The number is a ceiling, so nothing is required. */
+const CEILING =
+  /\b(?:up\s+to|less\s+than|fewer\s+than|under|no\s+more\s+than|not\s+more\s+than|(?:a\s+)?maximum(?:\s+of)?|max)\s*$/i;
+
+/** People with no experience are named as welcome in the same line. */
+const NEW_GRADS_TOO = /\b(?:new|recent)\s+(?:[\w.'’]+\s+){0,2}?grad(?:uate)?s?\b/i;
+
+/** "Mentoring new graduates", "unlike our new grad program": not said to them. */
+const ABOUT_NEW_GRADS = /\b(?:mentor|coach|train|supervis|guid|manag|teach|lead|support|unlike)\w*\s+(?:[\w-]+\s+){0,4}$/i;
+
+function takesNewGrads(clause) {
+  const m = NEW_GRADS_TOO.exec(clause);
+  return Boolean(m) && !NEGATION.test(clause) && !ABOUT_NEW_GRADS.test(clause.slice(0, m.index));
+}
+
+/** "Under 5 years of experience will not be considered": a floor worded as a ceiling. */
+const TURNED_AWAY = /\bnot\b(?!\s+more\s+than)|n['’]t\b|\bineligible\b/i;
+
+/** "Bachelor's degree or 2 years of experience": the degree alone is enough. */
+const DEGREE_OR = /\b(?:degree|bachelor['’]?s?|master['’]?s|ph\.?\s?d|[BM]\.?S)\b[^;]{0,300}\bor\s+(?:have\s+)?(?:an?\s+)?(?:minimum\s+(?:of\s+)?|at\s+least\s+)?$/i;
+const REPLACES_DEGREE = /\bsubstitut\w+|\bin\s+lieu\s+of\b|\bin\s+place\s+of\b/i;
+
+/** One posting for several grades, each with its own requirement. */
+const GRADE = /(?:^\W*|\bfor\s+)(?:level|tier|grade)\s+(\d|i{1,3}|iv|v)\b/i;
+
+/** "Option 1: a degree and 2 years. Option 2: 4 years.": either is enough. */
+const ONE_WAY_IN = /^\W*option\s+\w+\s*:/i;
+
+/** "For experienced hires: 2+ years": said to somebody other than a new graduate. */
+const FOR_SOMEBODY_SENIOR = /^\W*for\s+(?:more\s+)?(?:experienced|senior|mid)\b/i;
+
+/** "(new graduates encouraged)": an aside that widens the line and prefers nobody. */
+const WELCOMING_ASIDE = /\([^)]*\b(?:grad(?:uate)?s?|encouraged)\b[^)]*\)/gi;
+
+function countOf(word) {
+  return /^\d/.test(word) ? Number(word) : NUMBER_WORDS.indexOf(word.toLowerCase());
+}
+
+/** The least years each statement in one clause asks for. */
+function yearsAsked(clause) {
+  const asked = [];
+  for (const m of clause.matchAll(STATED_YEARS)) {
+    const before = clause.slice(0, m.index);
+    const after = clause.slice(m.index + m[0].length);
+    if (OF_SOMETHING_ELSE.test(after) || A_STRETCH_OF_TIME.test(before)) continue;
+    if (!OF_WORK.test(after) && !WORK_LABEL.test(before)) continue;
+    if (EMPLOYER_BEFORE.test(before) || EMPLOYER_AFTER.test(after)) continue;
+    if (DEGREE_OR.test(before) && !takesNewGrads(clause)) continue;
+    if (NOT_THEIRS.test(before)) continue;
+    // Months count once they make a year: "24 months of experience".
+    const months = /^m/i.test(m[3]);
+    if (months && !/^\s*of\s+(?:[\w-]+\s+){0,3}experience\b/i.test(clause.slice(m.index + m[0].length))) continue;
+    const years = months ? Math.floor(countOf(m[1]) / 12) : countOf(m[1]);
+    if (CEILING.test(before) && !TURNED_AWAY.test(clause)) asked.push({ years: 0, index: m.index });
+    else if ((months && years === 0) || years > MOST_YEARS) continue;
+    else asked.push({ years, index: m.index });
+  }
+  return asked;
+}
+
+/**
+ * The years of experience a full-time posting requires, with its sentence, or
+ * null when it states none.
+ *
+ * THE LEAST THAT GETS SOMEBODY IN, and never less than that: a row marked early
+ * career on a number read too low sends a new graduate to a job that will not
+ * take them.
+ *
+ *   a range            its low end. "0-2 years" asks for none, and so does "up to
+ *                      two years".
+ *   several lines      all of them apply, so the highest is the requirement.
+ *   alternatives       "BS + 3 years, or MS + 2, or PhD + 1" is satisfied by the
+ *                      least. The same when each line names a degree of its own.
+ *   preferred          not a requirement, and not read.
+ *   several grades     which one this row is, the text does not say. Null.
+ *   a larger number    somewhere this could not read it, "7+ years leading
+ *                      teams" beside "1+ years with Terraform". Null.
+ */
+function experience(lines, text) {
+  if (new Set(lines.map((l) => GRADE.exec(l)?.[1]?.toLowerCase()).filter(Boolean)).size > 1) return null;
+  let most = null;
+  const byDegree = new Map();
+  const readLines = new Set();
+  for (const line of lines) {
+    if (REPLACES_DEGREE.test(line)) continue;
+    for (const clause of line.split(/;\s+/)) {
+      if (PREFERENCE.test(clause.replace(WELCOMING_ASIDE, "")) || FOR_SOMEBODY_SENIOR.test(clause)) continue;
+      const asked = yearsAsked(clause);
+      if (asked.length === 0) continue;
+      readLines.add(line);
+      const between = clause.slice(asked[0].index, asked[asked.length - 1].index);
+      const all = asked.map((a) => a.years);
+      const found = {
+        years: takesNewGrads(clause)
+          ? 0
+          : /\bor\b/i.test(between) ? Math.min(...all) : Math.max(...all),
+        evidence: evidence(line),
+      };
+      // Two lines are alternatives when each names a degree of its own.
+      const way = ONE_WAY_IN.exec(line)?.[0] ?? DEGREE_NAMED.filter(([, p]) => p.test(clause)).map(([d]) => d).join();
+      if (way) {
+        if (!(byDegree.get(way)?.years >= found.years)) byDegree.set(way, found);
+      } else if (!most || found.years > most.years) most = found;
+    }
+  }
+  let least = null;
+  for (const found of byDegree.values()) if (!least || found.years < least.years) least = found;
+  const answer = !least || (most && most.years > least.years) ? most : least;
+  return answer && asksForMore(text, answer.years, readLines) ? null : answer;
+}
+
+/** The degree a clause names, for telling one way in from another. */
+const DEGREE_NAMED = [
+  ["bachelors", /\bbachelor['’]?s?\b|\bB\.?[SA]\.?\b/i],
+  ["masters", /\bmaster['’]?s?\b|\bM\.?S\.?\b/i],
+  ["phd", /\bph\.?\s?d\b/i],
+];
+
+/** Years in one place, years cleared, years of leave: not of work, whatever the number. */
+const YEARS_OF_LIFE =
+  /\b(?:resid\w*|lived?|living|address|clearance|polygraph|citizen\w*|passport|vacation|holidays?|pto|vest\w*|licen[cs]e|warranty|revenue|growth|history|commit\w*|founded|in\s+a\s+row)\b/i;
+
+/**
+ * Does the posting name more years than were read, somewhere the reading above
+ * could not follow? Asked of the whole text, the lines too long or too short to
+ * be read included, because a number that was missed is the one that matters.
+ */
+function asksForMore(text, years, readLines) {
+  const wishes = new Set(readSections(text).filter((l) => l.preferred).map((l) => l.line));
+  for (const piece of String(text ?? "").split(/\n|(?<=[a-z)][.!?])\s+/)) {
+    const line = piece.trim();
+    if (!line || readLines.has(line) || wishes.has(line)) continue;
+    if (PREFERENCE.test(line) || BOILERPLATE.test(line) || REPLACES_DEGREE.test(line)) continue;
+    if (YEARS_OF_LIFE.test(line) || takesNewGrads(line) || FOR_SOMEBODY_SENIOR.test(line)) continue;
+    for (const m of line.matchAll(STATED_YEARS)) {
+      const before = line.slice(0, m.index);
+      const after = line.slice(m.index + m[0].length);
+      const named = countOf(m[1]);
+      if (/^m/i.test(m[3]) || named <= years || named > MOST_YEARS) continue;
+      if (OF_SOMETHING_ELSE.test(after) || A_STRETCH_OF_TIME.test(before) || CEILING.test(before)) continue;
+      if (EMPLOYER_BEFORE.test(before) || EMPLOYER_AFTER.test(after) || NOT_THEIRS.test(before) || DEGREE_OR.test(before)) continue;
+      const floor = /\+|plus|more/i.test(m[0]) || /\b(?:at\s+least|minimum(?:\s+of)?|requires?|required|experience)\s*:?\s*$/i.test(before);
+      if (floor || /^\s*(?:of|in|with|as|\w+ing)\b/i.test(after)) return true;
+    }
+  }
+  return false;
 }
 
 /* ─────────────────────────────── year in school ─────────────────────────── */
@@ -663,9 +1011,22 @@ function schoolRule(lines) {
  *
  * Returns the five keys always, so a cache entry written by this revision can
  * be told from one written before it: an object with five nulls is "read, and
- * the posting states nothing", which is the answer on most of the board.
+ * the posting states nothing", which is the answer on most of the board. A
+ * new-grad role has a sixth, `experience`, and an internship never does: there
+ * "two years of experience" is about coursework more often than about work.
  */
-export function extractEligibility(text) {
+export function extractEligibility(text, roleType = "internship") {
+  if (roleType === "new_grad") {
+    const joined = withAlternativesJoined(text);
+    const lines = requirementLines(joined);
+    return {
+      ...fullTimeGraduation(lines),
+      degreeLevels: finishedDegrees(lines),
+      standing: null,
+      schoolRule: schoolRule(lines),
+      experience: experience(lines, joined),
+    };
+  }
   const lines = requirementLines(text);
   const { gradWindow, classYears } = graduation(lines);
   return {

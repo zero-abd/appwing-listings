@@ -65,13 +65,17 @@ import { PAY_CURRENCIES, PAY_PERIODS } from "./pay-text.mjs";
 
 /**
  * The feeds the board is built from, by the environment variable each address
- * is in.
+ * is in. `role` is the role type the feed's rows are published under.
  *
- * One today. Another kind of role is another line here, another variable in the
- * workflow, and whatever `isWanted` needs to know about it; every feed listed is
- * fetched and their entries are joined before anything is selected.
+ * THE NEW-GRAD FEED IS OPTIONAL, and leaving its variable empty is how it is
+ * switched off: the mirror is then built exactly as it was before the feed
+ * existed, and new-grad rows an earlier run published are left out. A variable
+ * that IS set and does not work is a failure and never read as "off".
  */
-export const UPSTREAMS = [{ role: "internship", variable: "LISTINGS_UPSTREAM_URL" }];
+export const UPSTREAMS = [
+  { role: "internship", variable: "LISTINGS_UPSTREAM_URL" },
+  { role: "new_grad", variable: "LISTINGS_NEW_GRAD_URL", optional: true },
+];
 
 /** A bare host name: no scheme, port, path, quote or list separator. */
 const HOST_NAME = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
@@ -90,16 +94,18 @@ function list(value) {
 /**
  * Everything this job must be told, or an error that says what is missing.
  *
- *   LISTINGS_UPSTREAM_URL       where the feed is.
+ *   LISTINGS_UPSTREAM_URL       where the internship feed is.
+ *   LISTINGS_NEW_GRAD_URL       where the new-grad feed is. Optional: empty means
+ *                               the board carries internships only.
  *   LISTINGS_AGGREGATOR_HOSTS   hosts that are the feed's own site rather than an
  *                               employer's, comma-separated. See `employerUrl`.
  *   LISTINGS_TRACKING_VALUES    what the feed calls itself in a link it wants
  *                               credit for, comma-separated. See
  *                               `cleanPostingUrl`.
  *
- * ALL THREE REQUIRED. Without the first there is no board. Without the other two
- * the run would look healthy and publish links that lead back to the feed, which
- * is the failure nobody would notice. For the same reason a value that is present
+ * THE OTHER THREE ARE REQUIRED. Without the internship feed there is no board.
+ * Without the last two the run would look healthy and publish links that lead
+ * back to the feed, which is the failure nobody would notice. For the same reason a value that is present
  * and could never match anything, like a host with a scheme or a slash on it, is
  * as wrong as a missing one. Failing leaves the last good mirror up.
  *
@@ -107,13 +113,14 @@ function list(value) {
  */
 export function readConfig(env) {
   const wrong = [];
-  const feeds = UPSTREAMS.map(({ role, variable }) => {
+  const feeds = UPSTREAMS.flatMap(({ role, variable, optional }) => {
     const url = String(env[variable] ?? "").trim();
+    if (optional && url === "") return [];
     const parsed = /^https?:\/\//i.test(url) && URL.canParse(url) ? new URL(url) : null;
     if (!parsed || parsed.username || parsed.password) {
       wrong.push(`${variable} (an http or https address with no user name or password in it)`);
     }
-    return { role, url };
+    return [{ role, url }];
   });
   const aggregatorHosts = list(env.LISTINGS_AGGREGATOR_HOSTS);
   if (aggregatorHosts.length === 0 || !aggregatorHosts.every((h) => HOST_NAME.test(h))) {
@@ -163,8 +170,23 @@ export const CATEGORY_MAP = new Map([
   ["Hardware Engineering", "hardware"],
 ]);
 
+/** A new-grad entry whose title says it is an internship after all. */
+const INTERNSHIP_TITLE = /\bintern(?:s|ship|ships)?\b|\bco-?ops?\b/i;
+
 /**
- * Is this upstream entry one this board carries?
+ * Or a job for somebody still enrolled: "Student Employee", "Contract Student
+ * Worker", "Graduate Assistant". Not a job ABOUT students, like "Product Manager,
+ * Student Loans" or "Student Success Analyst".
+ */
+const STUDENT_JOB_TITLE =
+  /\bstudent\b(?!\s*(?:&|\/|and\b)|\s+(?:loans?|lending|success|services?|information|affairs|financ\w+|accounts?|records?|experience|engagement|support|life|housing|enrol?lment|recruit\w*|products?|platforms?|programs?|outcomes?|learning|travel|insurance|health)\b)|\b(?:graduate|teaching)\s+(?:teaching\s+|research\s+)?assistant\b|\bwork[-\s]study\b/i;
+
+/**
+ * Is this upstream entry one this board carries, as this role type?
+ *
+ * A NEW-GRAD entry has no `terms` at all, so nothing is asked about the season.
+ * What is asked is that it is neither an internship nor a job for enrolled
+ * students: a few of the open ones say so in the title.
  *
  * `terms` is an array because a posting can be open for several terms at once.
  * `includes` rather than `[0] ===` for that reason: a Summer 2026 + Summer 2027
@@ -176,9 +198,12 @@ export const CATEGORY_MAP = new Map([
  * inactive ones here and every closure looks to the Worker like a listing that
  * vanished, which is the same row, reached by a worse path.
  */
-export function isWanted(entry) {
+export function isWanted(entry, role = "internship") {
   if (!entry || typeof entry !== "object") return false;
-  if (!Array.isArray(entry.terms) || !entry.terms.includes(SEASON)) return false;
+  if (role === "new_grad") {
+    const title = String(entry.title ?? "");
+    if (INTERNSHIP_TITLE.test(title) || STUDENT_JOB_TITLE.test(title)) return false;
+  } else if (!Array.isArray(entry.terms) || !entry.terms.includes(SEASON)) return false;
   if (!CATEGORY_MAP.has(entry.category)) return false;
   // `is_visible` is upstream's own "should anyone see this" flag; a hidden entry
   // is one they are not showing, and mirroring it would show it anyway.
@@ -220,6 +245,38 @@ function seconds(value) {
 export function isAggregatorHost(host, { aggregatorHosts } = NO_LINK_RULES) {
   const h = String(host ?? "").toLowerCase();
   return aggregatorHosts.some((a) => h === a || h.endsWith(`.${a}`));
+}
+
+/** The hosts that are the feed's own, for a script that needs only those. */
+export function feedHosts(env) {
+  return { aggregatorHosts: list(env.LISTINGS_AGGREGATOR_HOSTS) };
+}
+
+/**
+ * Does anything in this value name one of the feed's own hosts?
+ *
+ * Asked of whole rows, so that every field is covered, the ones added later
+ * included. The feed gives some postings no employer link at all, only its own
+ * page for them, and such a row would publish the feed's name and send people
+ * there to apply. A link that carries the host inside it, as a redirect does, is
+ * the same row, so escapes are undone first.
+ */
+export function namesFeed(value, { aggregatorHosts } = NO_LINK_RULES) {
+  if (aggregatorHosts.length === 0) return false;
+  let said = (typeof value === "string" ? value : (JSON.stringify(value) ?? "")).normalize("NFKC").toLowerCase();
+  for (let i = 0; i < 3 && said.includes("%"); i++) {
+    said = said.replace(/%([0-9a-f]{2})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16))).toLowerCase();
+  }
+  said = said.replace(/[\u00ad\u200b-\u200f\u2060\ufeff]/g, "").replace(/\u3002/g, ".");
+  return aggregatorHosts.some((host) => {
+    for (let at = said.indexOf(host); at >= 0; at = said.indexOf(host, at + 1)) {
+      const before = said[at - 1] ?? "";
+      const after = said.slice(at + host.length, at + host.length + 2);
+      // `not-feed.example` and `feed.example.org` are other people's hosts.
+      if (!/[a-z0-9-]/.test(before) && !/^(?:[a-z0-9-]|\.[a-z0-9])/.test(after)) return true;
+    }
+    return false;
+  });
 }
 
 /**
@@ -288,7 +345,7 @@ export const JUNK_PARAMS = ["mobile", "needsredirect"];
  * link crosses this function byte-for-byte — no re-encoding, no reordered
  * parameters, no snapshot churn.
  */
-export function cleanPostingUrl(value, { trackingValues } = NO_LINK_RULES) {
+export function cleanPostingUrl(value, rules = NO_LINK_RULES) {
   const raw = text(value);
   if (!raw) return undefined;
   let url;
@@ -298,7 +355,8 @@ export function cleanPostingUrl(value, { trackingValues } = NO_LINK_RULES) {
     return raw;
   }
   const isTracking = (name, v) =>
-    TRACKING_PARAMS.includes(name.toLowerCase()) && trackingValues.includes(v.trim().toLowerCase());
+    TRACKING_PARAMS.includes(name.toLowerCase()) &&
+    (rules.trackingValues.includes(v.trim().toLowerCase()) || namesFeed(v, rules));
   let removed = false;
   const kept = new URLSearchParams();
   for (const [name, v] of url.searchParams) {
@@ -596,12 +654,36 @@ export function eligibilityFields(scan) {
     };
   }
 
+  // New-grad postings only: the scanner asks no internship for it.
+  const x = e.experience;
+  if (x && typeof x === "object" && Number.isInteger(x.years) && x.years >= 0 && x.years <= 20 && sentence(x.evidence)) {
+    out.experience = { years: x.years, evidence: sentence(x.evidence) };
+  }
+
   return { eligibility: out };
 }
 
-export function compact(entry, scan, links = NO_LINK_RULES) {
+/**
+ * The scan entry as this role type may use it.
+ *
+ * Pay and eligibility are read by different rules for the two role types, so an
+ * entry read as the other one keeps only what does not depend on it. That is an
+ * id that moved from one feed to the other, until `selectToScan` has it read
+ * again.
+ */
+function scanFor(scan, role) {
+  if (!scan || (scan.roleType ?? "internship") === role) return scan;
+  return { ...scan, pay: null, eligibility: null };
+}
+
+export function compact(entry, cached, links = NO_LINK_RULES, role = "internship") {
+  const scan = scanFor(cached, role);
   return {
     id: entry.id,
+    // Written for new-grad rows only: absent has always meant an internship, and
+    // the internship rows must not change by a byte. No season either, because
+    // the file's is the internships' term.
+    ...(role === "new_grad" ? { roleType: role } : {}),
     company: text(entry.company_name) ?? "",
     title: withDegreeQualifier(text(entry.title) ?? "", entry.degrees),
     category: CATEGORY_MAP.get(entry.category),
@@ -651,16 +733,28 @@ export function compact(entry, scan, links = NO_LINK_RULES) {
  *
  * `links` is `readConfig(...).links`, and the one caller that publishes anything
  * always passes it.
+ *
+ * A ROW THAT NAMES THE FEED IS LEFT OUT, open or closed: see `namesFeed`. When
+ * only what was read from the posting does, the row goes without that reading.
+ * One that was published with an employer's link and has since lost it leaves the
+ * file, and the Worker closes it.
  */
-export function selectListings(raw, scanCache, links = NO_LINK_RULES) {
+export function selectListings(raw, scanCache, links = NO_LINK_RULES, role = "internship") {
   if (!Array.isArray(raw)) throw new Error("upstream listings.json is not an array");
   const scans = (scanCache && scanCache.entries) || {};
   const byId = new Map();
   for (const entry of raw) {
-    if (!isWanted(entry)) continue;
-    byId.set(entry.id, compact(entry, scans[entry.id], links));
+    if (!isWanted(entry, role)) continue;
+    let row = compact(entry, scans[entry.id], links, role);
+    if (namesFeed(row, links)) row = compact(entry, undefined, links, role);
+    if (namesFeed(row, links)) byId.delete(entry.id);
+    else byId.set(entry.id, row);
   }
-  return [...byId.values()].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  return sortById([...byId.values()]);
+}
+
+function sortById(listings) {
+  return listings.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 }
 
 /**
@@ -673,9 +767,17 @@ export function selectListings(raw, scanCache, links = NO_LINK_RULES) {
  * One line, no indentation. Indenting it costs about 40 KB for the
  * benefit of a diff nobody reads — the branch holds one machine-written file and
  * the review surface is this script, not its output.
+ *
+ * `dropsClosed` is this job's note to its own next run; see `dropOldClosures`.
  */
-export function buildSnapshot(listings) {
-  return `${JSON.stringify({ version: 1, season: SEASON, count: listings.length, listings })}\n`;
+export function buildSnapshot(listings, { dropsClosed = false } = {}) {
+  return `${JSON.stringify({
+    version: 1,
+    season: SEASON,
+    ...(dropsClosed ? { dropsClosed: true } : {}),
+    count: listings.length,
+    listings,
+  })}\n`;
 }
 
 /**
@@ -711,14 +813,136 @@ export function isCollapsed(before, now) {
   return Number.isInteger(before) && before >= SMALL_BOARD && now * 2 < before;
 }
 
-/** The open count of a committed mirror of THIS season, or undefined. */
-export function openInSnapshot(body) {
+/** The role type a published row is, which it states only when it is new-grad. */
+export function roleOf(listing) {
+  return listing?.roleType === "new_grad" ? "new_grad" : "internship";
+}
+
+/**
+ * The last mirror, as the next one needs it: each role type's rows, and whether
+ * old closures were already being dropped.
+ *
+ * Internships of another season are not this board's, so they are neither
+ * compared with nor kept. A new-grad row belongs to no season.
+ */
+export function readPrevious(body) {
+  const none = { rows: { internship: [], new_grad: [] }, dropsClosed: false };
   try {
     const parsed = JSON.parse(body);
-    return parsed?.season === SEASON && Array.isArray(parsed.listings) ? countOpen(parsed.listings) : undefined;
+    if (!Array.isArray(parsed?.listings)) return none;
+    const of = (role) => parsed.listings.filter((l) => l && roleOf(l) === role);
+    return {
+      rows: { internship: parsed.season === SEASON ? of("internship") : [], new_grad: of("new_grad") },
+      dropsClosed: parsed.dropsClosed === true,
+    };
   } catch {
-    return undefined;
+    return none;
   }
+}
+
+/** How long a closed row stays in the file, from when this job first saw it closed. */
+export const CLOSED_KEPT_SECONDS = 30 * 24 * 60 * 60;
+
+/**
+ * The rows without the ones that closed long ago.
+ *
+ * WHY. Five closed rows in six are postings nobody can apply to. The new-grad
+ * feed alone brings twice as many as the whole board holds, and the Worker parses this file on a small
+ * budget.
+ *
+ * NEVER AT THE MOMENT A ROW CLOSES. To the Worker, a row that was open and is
+ * now missing looks like a file that lost it, and when many go at once it holds
+ * them open for a day. It has to read `active: false` first, so the row stays for a month.
+ *
+ * `closedSeenAt` IS OUR OWN CLOCK, written on the closed row and carried from
+ * mirror to mirror, because upstream does not move its date when a role closes.
+ * A row that reopens loses it.
+ *
+ * A CLOSED ROW THE LAST MIRROR DID NOT HOLD IS NOT ADDED. Either nobody was ever
+ * shown it, or it has already been dropped. That one rule keeps the
+ * new-grad feed's old postings out on the first day and dropped rows out
+ * afterwards.
+ */
+export function dropOldClosures(listings, previous, now) {
+  const before = new Map(previous.map((l) => [l.id, l]));
+  return listings.flatMap((listing) => {
+    if (listing.active) return [listing];
+    const was = before.get(listing.id);
+    if (!was) return [];
+    const closedSeenAt = was.active === true ? now : (seconds(was.closedSeenAt) ?? now);
+    return now - closedSeenAt > CLOSED_KEPT_SECONDS ? [] : [{ ...listing, closedSeenAt }];
+  });
+}
+
+/**
+ * The next mirror, from what each feed answered and the last mirror.
+ *
+ * `answers` holds one `{ role, entries }` or `{ role, error }` for each feed that
+ * is configured. A role type with no answer is switched off, and none of its rows
+ * are published.
+ *
+ * EACH ROLE TYPE STANDS ALONE. One that failed, or that lost too much at once to
+ * believe (`isCollapsed`), keeps the rows of the last mirror as they were, and the
+ * other is still updated. `failures` says which and why, and the caller ends the
+ * run red so that somebody looks. When there is nothing new to publish, or no
+ * internships at all, this throws and the last mirror stays.
+ *
+ * AN ID IN BOTH FEEDS IS ONE POSTING, and the Worker keeps one row per id. It is
+ * the internship while that is open, because that is the row people already have
+ * in front of them. When only the new-grad copy is open it is the new-grad role,
+ * or a job somebody can apply to would be hidden behind one that closed. When both
+ * are closed it stays what it last was.
+ *
+ * OLD CLOSURES are dropped once the new-grad feed is on, and from then on even if
+ * it is switched off again, or thousands of dropped rows would come back at once.
+ * Until then an internship-only mirror is what it always was.
+ */
+export function buildMirror(answers, previous, { scanCache, links = NO_LINK_RULES, now, acceptSmaller = false }) {
+  const dropsClosed = previous.dropsClosed || answers.some((a) => a.role === "new_grad");
+  const kept = Object.fromEntries(
+    Object.entries(previous.rows).map(([role, rows]) => [role, rows.filter((l) => !namesFeed(l, links))]),
+  );
+  const published = Object.values(kept).flat();
+  const failures = [];
+  const rowsOf = { internship: [], new_grad: [] };
+  const openInternships = new Set();
+
+  for (const { role } of UPSTREAMS) {
+    const answer = answers.find((a) => a.role === role);
+    if (!answer) continue;
+    const last = kept[role];
+    let fresh = [];
+    let failure = answer.error;
+    if (!failure) {
+      fresh = selectListings(answer.entries, scanCache, links, role);
+      const openBefore = last.length > 0 ? countOpen(last) : undefined;
+      const openNow = countOpen(fresh);
+      if (isCollapsed(openBefore, openNow) && !(openNow > 0 && acceptSmaller)) {
+        failure =
+          `the ${role} feed gives ${openNow} open postings and the last mirror had ${openBefore ?? "none"}. ` +
+          "If that is right, run the job by hand with accept_smaller (an empty board is never accepted)";
+      }
+    }
+    if (failure) failures.push({ role, reason: failure });
+    rowsOf[role] = failure ? last : dropsClosed ? dropOldClosures(fresh, published, now) : fresh;
+    // What a refused internship feed says is open still counts here: its ids are
+    // not turned into new-grad roles on the strength of a bad file.
+    if (role === "internship") {
+      for (const l of [...fresh, ...rowsOf.internship]) if (l.active) openInternships.add(l.id);
+    }
+  }
+
+  if (rowsOf.internship.length === 0 || failures.length === answers.length) {
+    throw new Error(failures.map((f) => f.reason).join("; ") || "no internships to publish");
+  }
+  const wasNewGrad = new Set(kept.new_grad.map((l) => l.id));
+  const newGrad = new Map(rowsOf.new_grad.map((l) => [l.id, l]));
+  const closedInternships = new Set(rowsOf.internship.filter((l) => !l.active).map((l) => l.id));
+  for (const [id, row] of newGrad) {
+    if (openInternships.has(id) || (closedInternships.has(id) && !row.active && !wasNewGrad.has(id))) newGrad.delete(id);
+  }
+  const listings = [...rowsOf.internship.filter((l) => !newGrad.has(l.id)), ...newGrad.values()];
+  return { listings: sortById(listings), dropsClosed, failures };
 }
 
 /* ─────────────────────────────────── CLI ─────────────────────────────────── */
@@ -760,19 +984,33 @@ function parseEntries(body, what) {
   return entries;
 }
 
-async function readUpstream({ role, url }) {
-  let status;
-  let body;
+/**
+ * How long one feed may take to arrive, all of it. They are a few megabytes and
+ * take seconds. Without a limit, a feed that hung or dripped would hold the job
+ * until it was stopped, and the other feed's update would be lost with it.
+ */
+export const UPSTREAM_TIMEOUT_MS = 60_000;
+
+/** One feed's answer: its entries, or a sentence saying why there are none. */
+export async function readUpstream({ role, url }, file, timeoutMs = UPSTREAM_TIMEOUT_MS) {
   try {
-    const res = await fetch(url);
-    status = res.status;
-    body = res.ok ? await res.text() : null;
+    if (file) return { role, entries: parseEntries(readFileSync(file, "utf8"), "the input file") };
+    let status;
+    let body;
+    try {
+      // The signal covers the body as well as the first byte.
+      const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+      status = res.status;
+      body = res.ok ? await res.text() : null;
+    } catch (error) {
+      // The code and not the message: a message can hold the address.
+      throw new Error(`the ${role} feed could not be fetched (${error?.cause?.code ?? error?.name ?? "error"})`);
+    }
+    if (body === null) throw new Error(`the ${role} feed answered ${status}`);
+    return { role, entries: parseEntries(body, `the ${role} feed`) };
   } catch (error) {
-    // The code and not the message: a message can hold the address.
-    throw new Error(`the ${role} feed could not be fetched (${error?.cause?.code ?? error?.name ?? "error"})`);
+    return { role, error: error.message };
   }
-  if (body === null) throw new Error(`the ${role} feed answered ${status}`);
-  return parseEntries(body, `the ${role} feed`);
 }
 
 async function main() {
@@ -782,13 +1020,12 @@ async function main() {
   // `--check`: is this job able to finish? Asked before the scan, so a run that
   // could never publish does not first ask hundreds of employers for a page.
   if (process.argv.includes("--check")) {
-    console.log("configuration ok");
+    console.log(`configuration ok, new-grad feed ${feeds.some((f) => f.role === "new_grad") ? "on" : "off"}`);
     return;
   }
-  const input = arg("input");
-  const raw = input
-    ? parseEntries(readFileSync(input, "utf8"), "the input file")
-    : (await Promise.all(feeds.map(readUpstream))).flat();
+  // `--input` and `--input-new-grad` read a file in place of a feed's address.
+  const files = { internship: arg("input"), new_grad: arg("input-new-grad") };
+  const answers = await Promise.all(feeds.map((feed) => readUpstream(feed, files[feed.role])));
 
   // The scan cache, if the branch has one. A missing or unreadable file is not
   // an error: it is the first run, or the run after a scan that failed, and both
@@ -797,32 +1034,29 @@ async function main() {
   // postings on it.
   const scanCache = readScanCache(arg("scan-cache"));
 
-  const listings = selectListings(raw, scanCache, links);
-  const snapshot = buildSnapshot(listings);
-  const bytes = Buffer.byteLength(snapshot, "utf8");
-
   let previous = "";
   try {
     previous = readFileSync(out, "utf8");
   } catch {
     // No mirror yet — the first run on a fresh branch. Treated as "changed".
   }
+
+  // Throws before anything is written, and the exit code is 1 with it. The Worker
+  // marks every posting a mirror does not mention as closed, and the scan drops
+  // what it knows about them, so publishing an empty board costs far more than
+  // keeping yesterday's.
+  const { listings, dropsClosed, failures } = buildMirror(answers, readPrevious(previous), {
+    scanCache,
+    links,
+    now: Math.floor(Date.now() / 1000),
+    acceptSmaller: process.argv.includes("--accept-smaller"),
+  });
+  const snapshot = buildSnapshot(listings, { dropsClosed });
+  const bytes = Buffer.byteLength(snapshot, "utf8");
   const unchanged = isUnchanged(previous, snapshot);
 
-  // Before anything is written, and an exit code of 1 with it. The Worker marks
-  // every posting a mirror does not mention as closed, and the scan drops what it
-  // knows about them, so publishing an empty board costs far more than keeping
-  // yesterday's.
-  const openBefore = openInSnapshot(previous);
-  const openNow = countOpen(listings);
-  if (isCollapsed(openBefore, openNow) && !(openNow > 0 && process.argv.includes("--accept-smaller"))) {
-    throw new Error(
-      `the feed gives ${openNow} open postings and the last mirror had ${openBefore ?? "none"}. ` +
-        "If that is right, run the job by hand with accept_smaller (an empty board is never accepted)",
-    );
-  }
-
-  const upstreamCount = Array.isArray(raw) ? raw.length : 0;
+  const upstreamCount = answers.reduce((n, a) => n + (a.entries?.length ?? 0), 0);
+  const newGrad = listings.filter((l) => roleOf(l) === "new_grad");
   // `scanned` and `barred` are the two numbers that say whether the sponsorship
   // filter has an input yet.
   const scanned = listings.filter((l) => l.sponsorshipScannedAt !== undefined).length;
@@ -833,7 +1067,8 @@ async function main() {
   const paid = listings.filter((l) => l.payPeriod !== undefined).length;
   const eligible = listings.filter((l) => l.eligibility !== undefined).length;
   console.log(
-    `upstream=${upstreamCount} selected=${listings.length} active=${openNow} ` +
+    `upstream=${upstreamCount} selected=${listings.length} active=${countOpen(listings)} ` +
+      `newGrad=${newGrad.length} newGradActive=${countOpen(newGrad)} ` +
       `scanned=${scanned} barriers=${barred} pay=${paid} eligibility=${eligible} bytes=${bytes} unchanged=${unchanged}`,
   );
 
@@ -846,8 +1081,16 @@ async function main() {
     appendFileSync(
       process.env.GITHUB_OUTPUT,
       `changed=${unchanged ? "false" : "true"}\ncount=${listings.length}\nbytes=${bytes}\n` +
-        `scanned=${scanned}\nbarriers=${barred}\npay=${paid}\n`,
+        `newGrad=${countOpen(newGrad)}\nscanned=${scanned}\nbarriers=${barred}\npay=${paid}\n`,
     );
+  }
+
+  // Published, and still a failure. The commit step runs on `changed`, so the
+  // role type that worked goes out; the red run is how anybody learns that the
+  // other one is standing still.
+  for (const { role, reason } of failures) {
+    console.error(`${role} rows kept from the last mirror: ${reason}`);
+    process.exitCode = 1;
   }
 }
 

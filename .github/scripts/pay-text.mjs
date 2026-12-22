@@ -90,6 +90,20 @@
  *                        $32` is the mirror image and is kept: it names a
  *                        ceiling, and the ceiling is the half the filter reads.
  *
+ * ── A NEW-GRAD ROLE IS READ WITH TWO RULES CHANGED ────────────────────────
+ *
+ * `extractPay(text, "new_grad")`. Everything above was written for internships,
+ * and two of its refusals are wrong for a full-time job:
+ *
+ *   the other job        "new grad", "full-time base salary": here that is THIS
+ *                        job, so the sentence is read.
+ *   no period named      "Salary range is $140,000 to $150,000". On an
+ *                        internship the missing period is a guess. On a full-time
+ *                        job a five-figure salary is a year's, provided the
+ *                        sentence, or the heading above it, says it is pay.
+ *
+ * Internships are read exactly as before.
+ *
  * ── CURRENCY IS STORED AND SHOWN, AND ONLY USD IS EVER COMPARED ────────────
  *
  * `$` alone is USD unless the sentence says otherwise; `C$`, `CA$` and a `CAD`
@@ -212,7 +226,11 @@ const AMOUNT = new RegExp(
  * six thousand to two, and the sentences that would have needed it ("between $35
  * and $45") are rare enough not to be worth the ones it would break.
  */
-const RANGE_JOIN = /^\s*(?:-|–|—|−|to|through)\s*$/i;
+const RANGE_JOIN = new RegExp(String.raw`^\s*(?:-|–|—|−|to|through)\s*(?:\b(?:${CODE})\s*)?$`, "i");
+
+/** "between $79,000 and $100,000", with or without a code in front of either symbol. */
+const BETWEEN = new RegExp(String.raw`\bbetween\s*(?:\b(?:${CODE})\s*)?$`, "i");
+const AND = new RegExp(String.raw`^\s*and\s*(?:\b(?:${CODE})\s*)?$`, "i");
 
 /**
  * The word that ANNOUNCES a range, read from the text in front of its first
@@ -265,6 +283,9 @@ const PERIOD_LEAD = String.raw`(?:\/\s*|per\s+|an\s+|a\s+|paid\s+|,?\s*)?`;
  */
 const PERK =
   /\b(?:relocation|reloc\b|housing|accommodation|lodging|sign[- ]?on|signing|bonus|bonuses|equity|rsus?\b|stock|options?\s+grant|benefits?|tuition|reimbursement|reimburse|allowance|travel|airfare|flights?|meals?|food|commuter|transit|wellness|referral|retention|401\s?\(?k\)?|matching\s+contribution|scholarship|award|prize)\b/i;
+
+/** The same words, for splitting on. */
+const PERK_WORD = new RegExp(PERK.source.replace("(?:", "(?:insurance|"), "i");
 
 /**
  * The OTHER job's number: the salary of the full-time role this internship
@@ -322,6 +343,47 @@ const FLOOR_BEFORE =
  * because a posting writes the qualifier on either side of the unit.
  */
 const FLOOR_AFTER = /^\s*(?:\+|and\s+up\b|and\s+(?:above|higher)\b|or\s+(?:more|above|higher)\b)/i;
+
+/** Words that say a figure is what the job pays. */
+const SALARY =
+  /\bsalar(?:y|ies)\b|\bcompensation\b|\b(?:base|starting|hiring|pay)\s+(?:pay|range|rate|scale|band)\b|\bpay\s*:|\bwages?\b|\bearnings\b/i;
+
+/** The same, for a heading or a label standing on its own above the figure. */
+const PAY_HEADING = new RegExp(`${SALARY.source}|\\bpay\\b|\\bannual(?:ly)?\\b`, "i");
+
+/** The least a full-time year pays. No week or month of work pays this much. */
+const LEAST_YEARLY = 20_000;
+
+/**
+ * Is this figure a salary by its own words, whatever perks share the sentence?
+ *
+ * New-grad postings put the lot in one line: "$130K – $170K • Offers Equity",
+ * "In addition to the stock option package, the salary range is $125,000 -
+ * $150,000". A salary word between the last perk and the amount settles the
+ * first half, and the second is a perk only when it follows the amount directly
+ * ("$5,000 sign-on bonus").
+ */
+function salaryNotPerk(before, after, underPayHeading) {
+  const lead = before.split(PERK_WORD).pop() ?? "";
+  const says = SALARY.test(lead) || (underPayHeading && lead === before);
+  const directly = /^(?:(?!\s(?:plus|and)\s)[^.,;:•|()+]){0,40}/i.exec(after)[0];
+  return says && !PERK.test(directly) && !/\binsurance\b/i.test(before);
+}
+
+/**
+ * A line that is nothing but a range, as some job boards print the salary field:
+ * "$120K – $160K", "$125K – $400K • 0.01% – 1%". The line IS the label.
+ */
+const BARE_RANGE = /^[$€£₹]\s?[\d,.]+k?\s*[-–—]\s*[$€£₹]?\s?[\d,.]+k?(?:\s*(?:USD|CAD|EUR|GBP|AUD))?(?:\s*•.*)?$/i;
+
+/** What somebody might earn with commission or stock: used only when no base is stated. */
+const NOT_BASE = /\bOTE\b|\bon[-\s]target\b|\btotal\s+(?:target\s+|annual\s+)?(?:compensation|earnings|rewards?|cash|pay)\b/i;
+
+/** Money that belongs to customers, or that the company manages or raised. */
+const NOT_WAGES = /\b(?:customers?|clients?|manag(?:e|es|ing)|saved?|raised|insurance)\b/i;
+
+/** An application form's list of answers: "Less than 35,000 … Greater than $110/Hour". */
+const SALARY_MENU = /\bless\s+than\b.*\b(?:greater|more)\s+than\b|\bless\s+than\b.*\bover\b/i;
 
 /** How much of the sentence travels with the verdict. */
 export const MAX_EVIDENCE_CHARS = 300;
@@ -446,7 +508,9 @@ function joinsAsRange(sentence, first, second) {
   // range, and neither is the "and" of "$20/hour and 2 weeks of housing".
   const firstPhrase = periodPhraseAt(sentence, first.end);
   const gap = sentence.slice(firstPhrase ? firstPhrase.end : first.end, second.start);
-  if (!RANGE_JOIN.test(gap)) return false;
+  // "between $79,000 and $100,000": "and" joins a range only behind "between".
+  const between = AND.test(gap) && BETWEEN.test(sentence.slice(0, first.start));
+  if (!between && !RANGE_JOIN.test(gap)) return false;
   // A range runs upwards. Two figures the other way round are two figures.
   if (second.value < first.value) return false;
   // Two period words, both attached, and not the same one: whatever this is, the
@@ -571,20 +635,33 @@ function evidenceOf(sentence) {
  * a range: hiding a job the reader could have taken is the expensive error here.
  * Ties break on the FIRST figure in the posting, so the same text always yields
  * the same row.
+ *
+ * `roleType` is "new_grad" for a full-time posting; see the header.
  */
-export function extractPay(input) {
+export function extractPay(input, roleType = "internship") {
   const prose = toProse(input);
   if (!prose) return null;
 
   let best = null;
   let bestMonthly = -Infinity;
+  let bestIsBase = false;
+
+  const newGrad = roleType === "new_grad";
+  // Whether the line above says what follows is pay. It holds through a list of
+  // figures ("Level 1: …", "Level 2: …") and ends at the first line without one.
+  let underPayHeading = false;
 
   for (const sentence of sentences(prose)) {
     // Somebody else's salary. Stated at the sentence level, so it is read there.
-    if (OTHER_ROLE.test(sentence)) continue;
+    if (!newGrad && OTHER_ROLE.test(sentence)) continue;
 
     const figures = figuresIn(sentence);
+    const heading = underPayHeading;
+    underPayHeading = (figures.length > 0 && heading) || (sentence.length <= 120 && PAY_HEADING.test(sentence));
     if (figures.length === 0) continue;
+    // The form asking what the applicant wants, which says nothing about the job.
+    if (figures.length > 3 && SALARY_MENU.test(sentence)) continue;
+    const bareRange = newGrad && BARE_RANGE.test(sentence);
     const fallback = clausePeriod(sentence);
 
     for (let i = 0; i < figures.length; i += 1) {
@@ -594,7 +671,12 @@ export function extractPay(input) {
       // and not the rate. See the header.
       const from = i === 0 ? 0 : figures[i - 1].parts[figures[i - 1].parts.length - 1].end;
       const to = i + 1 < figures.length ? figures[i + 1].parts[0].start : sentence.length;
-      if (PERK.test(sentence.slice(from, to))) continue;
+      const end = figure.parts[figure.parts.length - 1].end;
+      const salary =
+        newGrad && salaryNotPerk(sentence.slice(from, figure.parts[0].start), sentence.slice(end, to), heading || bareRange);
+      if (!salary && PERK.test(sentence.slice(from, to))) continue;
+      const lead = sentence.slice(from, figure.parts[0].start);
+      if (newGrad && NOT_WAGES.test(lead)) continue;
 
       // A floor with no ceiling is not a maximum. Single figures only — a range
       // has already stated where it stops, and its own "from" is not this.
@@ -606,7 +688,8 @@ export function extractPay(input) {
         if (phrase && FLOOR_AFTER.test(sentence.slice(phrase.end, to))) continue;
       }
 
-      const period = attachedPeriod(sentence, figure) ?? fallback;
+      const yearly = newGrad && figure.min >= LEAST_YEARLY && (salary || heading || bareRange || SALARY.test(sentence));
+      const period = attachedPeriod(sentence, figure) ?? (yearly ? "year" : fallback);
       if (!period) continue;
 
       const band = PLAUSIBLE[period];
@@ -615,7 +698,9 @@ export function extractPay(input) {
       const currency = currencyOf(sentence, figure);
       const monthly = monthlyEquivalent({ max: figure.max, period });
       if (monthly === null) continue;
-      if (monthly > bestMonthly) {
+      const base = !(newGrad && NOT_BASE.test(lead));
+      if (base === bestIsBase ? monthly > bestMonthly : base) {
+        bestIsBase = base;
         bestMonthly = monthly;
         best = {
           min: figure.min,

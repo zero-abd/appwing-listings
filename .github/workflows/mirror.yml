@@ -15,10 +15,12 @@ name: Listings mirror
 # byte for byte, with the scripts it runs. It is disabled in the repository it is
 # written in. The scripts' headers say why the work is on a runner at all.
 #
-# EVERYTHING HERE AND IN THE LOG IS PUBLIC, so the three values that say where
-# the feed is are SECRETS and not variables: a variable is printed in clear in the
-# log of any step that uses it. `readConfig` in mirror-listings.mjs says what each
-# one is, and stops the run with their names if one is missing.
+# EVERYTHING HERE AND IN THE LOG IS PUBLIC, so the values that say where the
+# feeds are come from SECRETS and not variables: a variable is printed in clear in
+# the log of any step that uses it. `readConfig` in mirror-listings.mjs says what each
+# one is, and stops the run with their names if one is missing. One is optional:
+# LISTINGS_NEW_GRAD_URL switches the new-grad feed on, and deleting the secret
+# switches it off again.
 #
 # The push cannot start anything: no workflow in either repository runs on
 # `listings-data`. That branch is an orphan, so its commits never appear in the
@@ -40,7 +42,7 @@ on:
         type: string
       accept_smaller:
         description: >-
-          Publish even though the feed has fewer than half the open postings of the
+          Publish even though a feed has fewer than half the open postings of the
           last mirror. Only after checking that it is right. An empty board is
           never published.
         required: false
@@ -62,9 +64,10 @@ jobs:
   mirror:
     name: fetch, filter, commit
     runs-on: ubuntu-latest
-    # The scan stops itself after nine minutes (SCAN_BUDGET_MS), its step is
-    # stopped at eleven, and everything else here takes under one.
-    timeout-minutes: 14
+    # The scan's step is stopped at eleven minutes, the feeds are given up on after
+    # one (UPSTREAM_TIMEOUT_MS), and four failed pushes wait under two. The rest
+    # takes under one. A run that is stopped here publishes nothing it read.
+    timeout-minutes: 18
     steps:
       # The DATA branch at the workspace root. On the very first run it does not
       # exist, the checkout fails, and the next step creates it.
@@ -99,6 +102,7 @@ jobs:
       - name: Check the configuration
         env:
           LISTINGS_UPSTREAM_URL: ${{ secrets.LISTINGS_UPSTREAM_URL }}
+          LISTINGS_NEW_GRAD_URL: ${{ secrets.LISTINGS_NEW_GRAD_URL }}
           LISTINGS_AGGREGATOR_HOSTS: ${{ secrets.LISTINGS_AGGREGATOR_HOSTS }}
           LISTINGS_TRACKING_VALUES: ${{ secrets.LISTINGS_TRACKING_VALUES }}
         run: node tool/.github/scripts/mirror-listings.mjs --check
@@ -114,6 +118,7 @@ jobs:
         timeout-minutes: 11
         env:
           SCAN_LIMIT_INPUT: ${{ inputs.scan_limit }}
+          LISTINGS_AGGREGATOR_HOSTS: ${{ secrets.LISTINGS_AGGREGATOR_HOSTS }}
         run: |
           node tool/.github/scripts/scan-sponsorship.mjs \
             --listings listings.json \
@@ -124,6 +129,7 @@ jobs:
         id: build
         env:
           LISTINGS_UPSTREAM_URL: ${{ secrets.LISTINGS_UPSTREAM_URL }}
+          LISTINGS_NEW_GRAD_URL: ${{ secrets.LISTINGS_NEW_GRAD_URL }}
           LISTINGS_AGGREGATOR_HOSTS: ${{ secrets.LISTINGS_AGGREGATOR_HOSTS }}
           LISTINGS_TRACKING_VALUES: ${{ secrets.LISTINGS_TRACKING_VALUES }}
         run: |
@@ -134,15 +140,16 @@ jobs:
 
       # Either file moving is worth a commit, and the scan's is worth one even when
       # the build above FAILED (`!cancelled()`): a feed that is down for a day must
-      # not send every run back to read the same postings again. A failed build has
-      # written nothing, so listings.json is still the last good one, and the job
-      # still ends red.
+      # not send every run back to read the same postings again. A build that failed
+      # outright has written nothing, so listings.json is still the last good one. A
+      # build where only one of the two feeds failed has written the other's rows and
+      # kept the rest, and says `changed` like any other. Both end the job red.
       - name: Commit the mirror
         if: ${{ !cancelled() && (steps.build.outputs.changed == 'true' || steps.scan.outputs.scanChanged == 'true') }}
         env:
           REMOTE: https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git
           MESSAGE: >-
-            ${{ steps.build.outcome == 'success'
+            ${{ steps.build.outputs.count != ''
             && format('listings: {0} postings ({1} bytes), {2} sponsorship barriers', steps.build.outputs.count, steps.build.outputs.bytes, steps.build.outputs.barriers)
             || format('scan: {0} postings read, listings unchanged', steps.scan.outputs.scanned) }}
         run: |
@@ -186,6 +193,7 @@ jobs:
         run: |
           echo "changed=${{ steps.build.outputs.changed }}"
           echo "count=${{ steps.build.outputs.count }}"
+          echo "newGradOpen=${{ steps.build.outputs.newGrad }}"
           echo "bytes=${{ steps.build.outputs.bytes }}"
           echo "scanOutcome=${{ steps.scan.outcome }}"
           echo "scanChanged=${{ steps.scan.outputs.scanChanged }}"
