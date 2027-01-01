@@ -334,7 +334,7 @@ const PLAUSIBLE = {
  * a maximum is exactly what the filter compares.
  */
 const FLOOR_BEFORE =
-  /\b(?:begins?|starts?|starting|commences?|commencing)\s+(?:at|from)\s*$|\bminimum\s+of\s*$|\bat\s+least\s*$|\bno\s+less\s+than\s*$|\bfrom\s*$/i;
+  /\b(?:begins?|starts?|starting|commences?|commencing)\s+(?:at|from)\s*$|(?<!\b(?:no|not)\s+(?:\w+\s+)?)\b(?:over|above|more\s+than)\s*$|\bminimum\s+of\s*$|\bat\s+least\s*$|\bno\s+less\s+than\s*$|\bfrom\s*$/i;
 
 /**
  * The same claim made AFTER the amount: `$20+`, `$20 an hour and up`.
@@ -590,10 +590,23 @@ function attachedPeriod(sentence, figure) {
   return phrase ? phrase.period : null;
 }
 
+/**
+ * Two words that hold a period and are not one. "$3,846 per bi-weekly pay period"
+ * is not $3,846 a week, and "CAD 70,000–100,000 for the 8-month term" is not
+ * $100,000 a month: a number on the unit says how long the job lasts.
+ */
+const TWICE = /\b(?:bi|semi)[- ]?(?:weekly|monthly|annual(?:ly)?)\b|\b(?:every|per)\s+(?:two|2|other)\s+weeks?\b|\btwice\s+(?:(?:a|per|each)\s+(?:week|month|year)|weekly|monthly)\b/gi;
+const LASTS = /\b(?:\d+|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)[- ]+(?:hour|hr|week|wk|month|year|yr)s?\b/gi;
+
 /** The one period this sentence names, or null when it names none or several. */
 function clausePeriod(sentence) {
-  const named = PERIOD_IN_TEXT.filter(([, re]) => re.test(sentence)).map(([period]) => period);
-  return named.length === 1 ? named[0] : null;
+  const named = PERIOD_IN_TEXT.filter(([, re]) => re.test(sentence.replace(TWICE, " ")));
+  if (named.length !== 1) return null;
+  // Paid every two weeks, a rate by the hour is still one. A salary is not.
+  if (sentence.search(TWICE) !== -1 && named[0][0] !== "hour") return null;
+  // Asked of the whole sentence first, so a length never leaves a second period
+  // standing as the only one.
+  return named[0][1].test(sentence.replace(LASTS, " ")) ? named[0][0] : null;
 }
 
 /**
